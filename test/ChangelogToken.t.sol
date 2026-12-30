@@ -4,29 +4,9 @@ pragma solidity 0.8.26;
 import {ChangelogToken} from "../src/ChangelogToken.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
+import {TokenTestBase, Vm} from "./TokenTestBase.sol";
 
-// Only the Foundry cheatcodes used by this suite.
-interface Vm {
-    struct Log {
-        bytes32[] topics;
-        bytes data;
-        address emitter;
-    }
-
-    function recordLogs() external;
-    function getRecordedLogs() external returns (Log[] memory);
-    function expectEmit(address emitter) external;
-    function expectRevert(bytes calldata reason) external;
-    function prank(address caller) external;
-}
-
-contract ChangelogTokenTest {
-    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-    uint256 private constant SUPPLY = 1e27;
-    address private constant ALICE = address(0xA11CE);
-    address private constant BOB = address(0xB0B);
-    address private constant SPENDER = address(0x5EED);
-
+contract ChangelogTokenTest is TokenTestBase {
     ChangelogToken private token;
 
     function setUp() public {
@@ -39,6 +19,23 @@ contract ChangelogTokenTest {
         assert(token.decimals() == 18);
         assert(token.totalSupply() == SUPPLY);
         assert(token.balanceOf(address(this)) == SUPPLY);
+    }
+
+    function test_walletDeploymentCreditsOnlyTheNewDeployer() public {
+        vm.prank(ALICE);
+        ChangelogToken created = new ChangelogToken();
+
+        assert(created.totalSupply() == SUPPLY);
+        assert(created.balanceOf(ALICE) == SUPPLY);
+        assert(created.balanceOf(address(this)) == 0);
+        assert(created.balanceOf(address(created)) == 0);
+        assert(created.balanceOf(address(0)) == 0);
+    }
+
+    function test_constructorRejectsMintToZero() public {
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidReceiver.selector, address(0)));
+        vm.prank(address(0));
+        new ChangelogToken();
     }
 
     function test_create2EmitsOneMintToDeployingContract() public {
@@ -85,6 +82,48 @@ contract ChangelogTokenTest {
         assert(token.balanceOf(ALICE) == 0);
     }
 
+    function test_zeroTransferFromWithoutFundsOrApprovalStillEmitsTransfer() public {
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(ALICE, BOB, 0);
+        vm.prank(SPENDER);
+        assert(token.transferFrom(ALICE, BOB, 0));
+        assert(token.allowance(ALICE, SPENDER) == 0);
+        assert(token.balanceOf(ALICE) == 0);
+        assert(token.balanceOf(BOB) == 0);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
+    function test_delegatedSelfTransferSpendsAllowanceExactlyOnce() public {
+        assert(token.approve(SPENDER, 1));
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(address(this), address(this), 1);
+        vm.prank(SPENDER);
+        assert(token.transferFrom(address(this), address(this), 1));
+        assert(token.allowance(address(this), SPENDER) == 0);
+        assert(token.balanceOf(address(this)) == SUPPLY);
+
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, SPENDER, 0, 1));
+        vm.prank(SPENDER);
+        token.transferFrom(address(this), SPENDER, 1);
+        assert(token.balanceOf(SPENDER) == 0);
+    }
+
+    function test_overdrawCannotBypassBalanceCheckBySendingToSelf() public {
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientBalance.selector, address(this), SUPPLY, SUPPLY + 1)
+        );
+        token.transfer(address(this), SUPPLY + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IERC20Errors.ERC20InsufficientBalance.selector, address(this), SUPPLY, type(uint256).max
+            )
+        );
+        token.transfer(ALICE, type(uint256).max);
+        assert(token.balanceOf(address(this)) == SUPPLY);
+        assert(token.balanceOf(ALICE) == 0);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
     function testFuzz_transfersConserveSupplyAndConsumeAllowance(uint256 funding, uint256 spending) public {
         uint256 amount = funding % (SUPPLY + 1);
         uint256 spent = spending % (amount + 1);
@@ -104,6 +143,92 @@ contract ChangelogTokenTest {
         assert(token.balanceOf(ALICE) == amount - spent);
         assert(token.balanceOf(BOB) == spent);
         assert(token.totalSupply() == SUPPLY);
+    }
+
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_splitSpendingRoundTripDoesNotRestoreAllowance(uint256 amountSeed, uint256 splitSeed) public {
+        uint256 amount = 2 + amountSeed % (SUPPLY - 1);
+        uint256 first = 1 + splitSeed % (amount - 1);
+        assert(token.approve(SPENDER, amount));
+        vm.prank(SPENDER);
+        assert(token.transferFrom(address(this), ALICE, first));
+        assert(token.balanceOf(ALICE) == first);
+        assert(token.allowance(address(this), SPENDER) == amount - first);
+
+        vm.prank(SPENDER);
+        assert(token.transferFrom(address(this), ALICE, amount - first));
+        assert(token.balanceOf(ALICE) == amount);
+        assert(token.balanceOf(address(this)) == SUPPLY - amount);
+        assert(token.allowance(address(this), SPENDER) == 0);
+
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(ALICE, address(this), amount);
+        vm.prank(ALICE);
+        assert(token.transfer(address(this), amount));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, SPENDER, 0, 1));
+        vm.prank(SPENDER);
+        token.transferFrom(address(this), ALICE, 1);
+        assert(token.balanceOf(ALICE) == 0);
+        assert(token.balanceOf(address(this)) == SUPPLY);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_oneUnitShortCanRetryAfterTopUp(uint256 seed) public {
+        uint256 available = seed % SUPPLY;
+        uint256 requested = available + 1;
+        assert(token.transfer(ALICE, available));
+        vm.prank(ALICE);
+        assert(token.approve(SPENDER, requested));
+
+        bytes memory reason =
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientBalance.selector, ALICE, available, requested);
+        vm.expectRevert(reason);
+        vm.prank(ALICE);
+        token.transfer(BOB, requested);
+        vm.expectRevert(reason);
+        vm.prank(SPENDER);
+        token.transferFrom(ALICE, BOB, requested);
+        assert(token.balanceOf(ALICE) == available);
+        assert(token.balanceOf(BOB) == 0);
+        assert(token.allowance(ALICE, SPENDER) == requested);
+
+        assert(token.transfer(ALICE, 1));
+        vm.prank(SPENDER);
+        assert(token.transferFrom(ALICE, BOB, requested));
+        assert(token.balanceOf(ALICE) == 0);
+        assert(token.balanceOf(BOB) == requested);
+        assert(token.allowance(ALICE, SPENDER) == 0);
+        assert(token.balanceOf(address(this)) == SUPPLY - requested);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
+    function test_largestFiniteApprovalBeforeFundingIsDebitedForFullSupply() public {
+        uint256 limit = type(uint256).max - 1;
+        vm.prank(ALICE);
+        assert(token.approve(SPENDER, limit));
+        assert(token.transfer(ALICE, SUPPLY));
+        vm.prank(SPENDER);
+        assert(token.transferFrom(ALICE, BOB, SUPPLY));
+        assert(token.allowance(ALICE, SPENDER) == limit - SUPPLY);
+        assert(token.balanceOf(ALICE) == 0);
+        assert(token.balanceOf(BOB) == SUPPLY);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
+    function test_replacingApprovalPreservesOtherSpenderLimits() public {
+        assert(token.approve(SPENDER, type(uint256).max));
+        assert(token.approve(BOB, 7));
+        vm.expectEmit(address(token));
+        emit IERC20.Approval(address(this), SPENDER, 2);
+        assert(token.approve(SPENDER, 2));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, SPENDER, 2, 3));
+        vm.prank(SPENDER);
+        token.transferFrom(address(this), ALICE, 3);
+        assert(token.allowance(address(this), SPENDER) == 2);
+        assert(token.allowance(address(this), BOB) == 7);
+        assert(token.balanceOf(address(this)) == SUPPLY);
+        assert(token.balanceOf(ALICE) == 0);
     }
 
     function test_maxAllowanceRemainsUntilRevoked() public {
@@ -161,10 +286,53 @@ contract ChangelogTokenTest {
         assert(token.totalSupply() == SUPPLY);
     }
 
+    function test_zeroSenderCannotMintByTransferOrApprove() public {
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidSender.selector, address(0)));
+        vm.prank(address(0));
+        token.transfer(ALICE, 1);
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidApprover.selector, address(0)));
+        vm.prank(address(0));
+        token.approve(SPENDER, 1);
+        assert(token.allowance(address(0), SPENDER) == 0);
+        assert(token.balanceOf(ALICE) == 0);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
+    function test_transferFromToZeroCannotBurnOrConsumeAllowance() public {
+        assert(token.approve(SPENDER, SUPPLY));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidReceiver.selector, address(0)));
+        vm.prank(SPENDER);
+        token.transferFrom(address(this), address(0), SUPPLY);
+        assert(token.allowance(address(this), SPENDER) == SUPPLY);
+        assert(token.balanceOf(address(this)) == SUPPLY);
+        assert(token.balanceOf(address(0)) == 0);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
     function test_deployerCannotMintAgain() public {
         (bool success,) = address(token).call(abi.encodeWithSignature("mint(address,uint256)", ALICE, 1));
         assert(!success);
         assert(token.balanceOf(ALICE) == 0);
         assert(token.totalSupply() == SUPPLY);
+    }
+
+    function test_holderAndApprovedSpenderCannotChangeSupply() public {
+        assert(token.transfer(ALICE, SUPPLY));
+        vm.prank(ALICE);
+        assert(token.approve(SPENDER, 1));
+
+        vm.prank(ALICE);
+        (bool minted,) = address(token).call(abi.encodeWithSignature("mint(address,uint256)", ALICE, 1));
+        assert(!minted);
+        vm.prank(ALICE);
+        (bool burned,) = address(token).call(abi.encodeWithSignature("burn(uint256)", 1));
+        assert(!burned);
+        vm.prank(SPENDER);
+        (bool burnedFrom,) = address(token).call(abi.encodeWithSignature("burnFrom(address,uint256)", ALICE, 1));
+        assert(!burnedFrom);
+
+        assert(token.totalSupply() == SUPPLY);
+        assert(token.balanceOf(ALICE) == SUPPLY);
+        assert(token.allowance(ALICE, SPENDER) == 1);
     }
 }
